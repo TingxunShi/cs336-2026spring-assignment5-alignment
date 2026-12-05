@@ -99,7 +99,7 @@ def compute_group_normalized_rewards_grpo(
 
     # Normalize advantages if needed
     if advantage_normalizer == "std":
-        std_dev = advantages.std(dim=1, keepdim=True) + advantage_eps
+        std_dev = advantages.std(dim=1, keepdim=True, unbiased=(group_size > 1)) + advantage_eps
         normalized_advantages = advantages / std_dev
     elif advantage_normalizer == "mean":
         normalized_advantages = advantages / (grouped_rewards.mean(dim=1, keepdim=True) + advantage_eps)
@@ -112,7 +112,7 @@ def compute_group_normalized_rewards_grpo(
     flattened_advantages = normalized_advantages.view(-1)
     metadata = {
         "mean_advantage": flattened_advantages.mean().item(),
-        "std_advantage": flattened_advantages.std().item(),
+        "std_advantage": flattened_advantages.std(unbiased=(flattened_advantages.numel() > 1)).item(),
         "max_advantage": flattened_advantages.max().item(),
         "min_advantage": flattened_advantages.min().item(),
     }
@@ -164,14 +164,41 @@ def compute_policy_gradient_loss(
                 Statistics from the underlying loss call, such as
                 clip-fraction components.
     """
+    if importance_reweighting_method != "none":
+        assert old_log_probs is not None, "old_log_probs required if importance_reweighting_method is not `none`"
+    
+    if importance_reweighting_method in ('grpo', 'gspo'):
+        assert cliprange is not None, "cliprange required if importance_reweighting_method is `grpo` or `gspo`"
+    
+    if importance_reweighting_method == "gspo":
+        assert response_mask is not None, "response_mask required if importance_reweighting_method is `gspo`"
+
     advantages = raw_rewards_or_advantages.view(-1, 1)  # Shape (batch_size, 1)
-    per_token_loss = -policy_log_probs * advantages  # Shape (batch_size, sequence_length)
+    
     metadata = {}
     if importance_reweighting_method == "none":
-        return per_token_loss, metadata
-
-    raise NotImplementedError(f"Importance reweighting method '{importance_reweighting_method}' is not implemented yet.")
-
+        per_token_loss = -policy_log_probs * advantages  # Shape (batch_size, sequence_length)
+    elif importance_reweighting_method == "noclip":
+        importance_reweighting_terms = torch.exp(policy_log_probs - old_log_probs)
+        per_token_loss = -importance_reweighting_terms * advantages
+    elif importance_reweighting_method == "grpo":
+        importance_reweighting_terms = torch.exp(policy_log_probs - old_log_probs)
+        per_token_loss = torch.max(
+            -importance_reweighting_terms * advantages,
+            -torch.clamp(importance_reweighting_terms, min=1-cliprange, max=1+cliprange) * advantages,
+        )
+    elif importance_reweighting_method == "gspo":
+        sequence_length = response_mask.sum(dim=1, keepdim=True).clamp(min=1)
+        sequence_log_ratio = ((policy_log_probs - old_log_probs) * response_mask).sum(dim=1, keepdim=True) / sequence_length
+        importance_reweighting_terms = torch.exp(sequence_log_ratio)
+        per_token_loss = torch.max(
+            -importance_reweighting_terms * advantages,
+            -torch.clamp(importance_reweighting_terms, min=1-cliprange, max=1+cliprange) * advantages,
+        ).expand_as(policy_log_probs)
+    else:
+        raise NotImplementedError("Importance reweighting method valid values: none | noclip | grpo | gspo")
+    return per_token_loss, metadata
+    
 
 def aggregate_loss_across_microbatch_sequence(
     per_token_policy_gradient_loss: torch.Tensor,
@@ -203,7 +230,7 @@ def aggregate_loss_across_microbatch_sequence(
             backward on this loss.
     """
     if loss_normalization == "sequence":
-        sequence_length = mask.sum(dim=1)  # Shape (batch_size,)
+        sequence_length = mask.sum(dim=1).clamp(min=1)  # Shape (batch_size,)
         sequence_loss = (per_token_policy_gradient_loss * mask).sum(dim=1) / sequence_length  # Shape (batch_size,)
         loss = sequence_loss.mean()  # Scalar
     elif loss_normalization == "constant":
@@ -311,15 +338,16 @@ def grpo_train_step(
     microbatch_losses = []
     total_token_entropy = 0.0
     num_response_tokens = 0
+    tokenized_results = tokenize_prompt_and_output(repeated_prompts, rollout_responses, tokenizer)
     
     for i in range(0, len(repeated_prompts), microbatch_size):
-        microbatch_prompts = repeated_prompts[i:i + microbatch_size]
-        microbatch_responses = rollout_responses[i:i + microbatch_size]
-
-        tokenized_results = tokenize_prompt_and_output(microbatch_prompts, microbatch_responses, tokenizer)
-        microbatch_input_ids = tokenized_results["input_ids"].to(model.device)
-        microbatch_labels = tokenized_results["labels"].to(model.device)
-        microbatch_response_mask = tokenized_results["response_mask"].to(model.device)
+        microbatch_input_ids = tokenized_results["input_ids"][i:i + microbatch_size].to(model.device)
+        microbatch_labels = tokenized_results["labels"][i:i + microbatch_size].to(model.device)
+        microbatch_response_mask = tokenized_results["response_mask"][i:i + microbatch_size].to(model.device)
+        microbatch_old_log_probs = (
+            old_log_probs[i:i + microbatch_size].to(model.device)
+            if old_log_probs is not None else None
+        )
 
         # Compute log probabilities of the responses
         policy_log_probs = get_response_log_probs(
@@ -337,7 +365,7 @@ def grpo_train_step(
             microbatch_advantages,
             policy_log_probs["log_probs"],
             importance_reweighting_method,
-            old_log_probs,
+            microbatch_old_log_probs,
             cliprange,
             response_mask=microbatch_response_mask
         )
@@ -351,7 +379,7 @@ def grpo_train_step(
         )
 
         if loss_normalization == "sequence":
-            loss = loss * len(microbatch_prompts) / len(repeated_prompts)  # Adjust for gradient accumulation
+            loss = loss * microbatch_input_ids.shape[0] / len(repeated_prompts)  # Adjust for gradient accumulation
         # Backpropagation
         loss.backward()
 
@@ -372,7 +400,7 @@ def grpo_train_step(
         **advantage_metadata,
         "loss": batch_loss,
         "grad_norm": grad_norm,  # Before clipping, over the accumulated batch gradient.
-        "token_entropy": total_token_entropy / num_response_tokens,
+        "token_entropy": total_token_entropy / max(num_response_tokens, 1),
         "mean_response_length": num_response_tokens / len(rollout_responses),
     }
     return torch.tensor(batch_loss), metadata
